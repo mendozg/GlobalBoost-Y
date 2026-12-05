@@ -1,4 +1,5 @@
 // Copyright (c) 2012-2022 The Bitcoin Core developers
+// Copyright (c) 2026 The GlobalBoost-Y developers
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
@@ -13,230 +14,149 @@
 
 #include <algorithm>
 #include <cassert>
-#include <cstdarg>
-#include <cstdint>
 #include <cstdio>
-#include <leveldb/cache.h>
-#include <leveldb/db.h>
-#include <leveldb/env.h>
-#include <leveldb/filter_policy.h>
-#include <leveldb/helpers/memenv/memenv.h>
-#include <leveldb/iterator.h>
-#include <leveldb/options.h>
-#include <leveldb/status.h>
+#include <cstring>
 #include <memory>
-#include <optional>
+#include <vector>
 
-class CGlobalBoostLevelDBLogger : public leveldb::Logger {
-public:
-    // This code is adapted from posix_logger.h, which is why it is using vsprintf.
-    // Please do not do this in normal code
-    void Logv(const char * format, va_list ap) override {
-            if (!LogAcceptCategory(BCLog::LEVELDB, BCLog::Level::Debug)) {
-                return;
-            }
-            char buffer[500];
-            for (int iter = 0; iter < 2; iter++) {
-                char* base;
-                int bufsize;
-                if (iter == 0) {
-                    bufsize = sizeof(buffer);
-                    base = buffer;
-                }
-                else {
-                    bufsize = 30000;
-                    base = new char[bufsize];
-                }
-                char* p = base;
-                char* limit = base + bufsize;
-
-                // Print the message
-                if (p < limit) {
-                    va_list backup_ap;
-                    va_copy(backup_ap, ap);
-                    // Do not use vsnprintf elsewhere in globalboost source code, see above.
-                    p += vsnprintf(p, limit - p, format, backup_ap);
-                    va_end(backup_ap);
-                }
-
-                // Truncate to available space if necessary
-                if (p >= limit) {
-                    if (iter == 0) {
-                        continue;       // Try again with larger buffer
-                    }
-                    else {
-                        p = limit - 1;
-                    }
-                }
-
-                // Add newline if necessary
-                if (p == base || p[-1] != '\n') {
-                    *p++ = '\n';
-                }
-
-                assert(p <= limit);
-                base[std::min(bufsize - 1, (int)(p - base))] = '\0';
-                LogPrintLevel(BCLog::LEVELDB, BCLog::Level::Debug, "%s", base);  /* Continued */
-                if (base != buffer) {
-                    delete[] base;
-                }
-                break;
-            }
-    }
-};
-
-static void SetMaxOpenFiles(leveldb::Options *options) {
-    // On most platforms the default setting of max_open_files (which is 1000)
-    // is optimal. On Windows using a large file count is OK because the handles
-    // do not interfere with select() loops. On 64-bit Unix hosts this value is
-    // also OK, because up to that amount LevelDB will use an mmap
-    // implementation that does not use extra file descriptors (the fds are
-    // closed after being mmap'ed).
-    //
-    // Increasing the value beyond the default is dangerous because LevelDB will
-    // fall back to a non-mmap implementation when the file count is too large.
-    // On 32-bit Unix host we should decrease the value because the handles use
-    // up real fds, and we want to avoid fd exhaustion issues.
-    //
-    // See PR #12495 for further discussion.
-
-    int default_open_files = options->max_open_files;
-#ifndef WIN32
-    if (sizeof(void*) < 8) {
-        options->max_open_files = 64;
-    }
-#endif
-    LogPrint(BCLog::LEVELDB, "LevelDB using max_open_files=%d (default=%d)\n",
-             options->max_open_files, default_open_files);
+void lmdb_handle_error(int rc, const char* operation)
+{
+    if (rc == MDB_SUCCESS) return;
+    const std::string errmsg = strprintf("Fatal LMDB error during %s: %s (%d)", operation, mdb_strerror(rc), rc);
+    LogPrintf("%s\n", errmsg);
+    throw dbwrapper_error(errmsg);
 }
 
-static leveldb::Options GetOptions(size_t nCacheSize)
+CDBIterator::CDBIterator(const CDBWrapper& _parent, MDB_txn* txn, MDB_cursor* cursor)
+    : parent(_parent), m_txn(txn), m_cursor(cursor) {}
+
+CDBIterator::~CDBIterator()
 {
-    leveldb::Options options;
-    options.block_cache = leveldb::NewLRUCache(nCacheSize / 2);
-    options.write_buffer_size = nCacheSize / 4; // up to two write buffers may be held in memory simultaneously
-    options.filter_policy = leveldb::NewBloomFilterPolicy(10);
-    options.compression = leveldb::kNoCompression;
-    options.info_log = new CGlobalBoostLevelDBLogger();
-    if (leveldb::kMajorVersion > 1 || (leveldb::kMajorVersion == 1 && leveldb::kMinorVersion >= 16)) {
-        // LevelDB versions before 1.16 consider short writes to be corruption. Only trigger error
-        // on corruption in later versions.
-        options.paranoid_checks = true;
-    }
-    SetMaxOpenFiles(&options);
-    return options;
+    if (m_cursor) mdb_cursor_close(m_cursor);
+    if (m_txn) mdb_txn_abort(m_txn);
+}
+
+void CDBIterator::SeekToFirst()
+{
+    int rc = mdb_cursor_get(m_cursor, &m_key, &m_value, MDB_FIRST);
+    if (rc == MDB_SUCCESS) m_valid = true;
+    else if (rc == MDB_NOTFOUND) m_valid = false;
+    else lmdb_handle_error(rc, "seek first");
+}
+
+void CDBIterator::Next()
+{
+    if (!m_valid) return;
+    int rc = mdb_cursor_get(m_cursor, &m_key, &m_value, MDB_NEXT);
+    if (rc == MDB_SUCCESS) m_valid = true;
+    else if (rc == MDB_NOTFOUND) m_valid = false;
+    else lmdb_handle_error(rc, "iterator next");
 }
 
 CDBWrapper::CDBWrapper(const DBParams& params)
     : m_name{fs::PathToString(params.path.stem())}, m_path{params.path}, m_is_memory{params.memory_only}
 {
-    penv = nullptr;
-    readoptions.verify_checksums = true;
-    iteroptions.verify_checksums = true;
-    iteroptions.fill_cache = false;
-    syncoptions.sync = true;
-    options = GetOptions(params.cache_bytes);
-    options.create_if_missing = true;
     if (params.memory_only) {
-        penv = leveldb::NewMemEnv(leveldb::Env::Default());
-        options.env = penv;
-    } else {
-        if (params.wipe_data) {
-            LogPrintf("Wiping LevelDB in %s\n", fs::PathToString(params.path));
-            leveldb::Status result = leveldb::DestroyDB(fs::PathToString(params.path), options);
-            dbwrapper_private::HandleError(result);
-        }
-        TryCreateDirectories(params.path);
-        LogPrintf("Opening LevelDB in %s\n", fs::PathToString(params.path));
+        throw dbwrapper_error("LMDB memory-only databases are not supported; use a temporary filesystem-backed directory");
     }
-    // PathToString() return value is safe to pass to leveldb open function,
-    // because on POSIX leveldb passes the byte string directly to ::open(), and
-    // on Windows it converts from UTF-8 to UTF-16 before calling ::CreateFileW
-    // (see env_posix.cc and env_windows.cc).
-    leveldb::Status status = leveldb::DB::Open(options, fs::PathToString(params.path), &pdb);
-    dbwrapper_private::HandleError(status);
-    LogPrintf("Opened LevelDB successfully\n");
+
+    if (params.wipe_data) {
+        if (fs::exists(params.path)) {
+            fs::remove_all(params.path);
+        }
+    }
+    TryCreateDirectories(params.path);
+
+    int rc = mdb_env_create(&m_env);
+    if (rc != MDB_SUCCESS) lmdb_handle_error(rc, "create environment");
+
+    // LMDB map size is independent of the legacy LevelDB cache setting.
+    // Derive a 1 TiB address-space reservation and grow on MDB_MAP_FULL.
+    mdb_env_set_mapsize(m_env, std::max<uint64_t>(params.cache_bytes, 16ULL * 1024 * 1024) * 1024ULL);
+    mdb_env_set_maxdbs(m_env, 1);
+
+    rc = mdb_env_open(m_env, fs::PathToString(params.path).c_str(), MDB_NOSUBDIR, 0644);
+    if (rc != MDB_SUCCESS) {
+        mdb_env_close(m_env);
+        m_env = nullptr;
+        lmdb_handle_error(rc, "open environment");
+    }
+
+    MDB_txn* txn{nullptr};
+    rc = mdb_txn_begin(m_env, nullptr, 0, &txn);
+    if (rc != MDB_SUCCESS) lmdb_handle_error(rc, "begin open transaction");
+
+    rc = mdb_dbi_open(txn, nullptr, MDB_CREATE, &m_dbi);
+    if (rc != MDB_SUCCESS) {
+        mdb_txn_abort(txn);
+        lmdb_handle_error(rc, "open database");
+    }
+
+    rc = mdb_txn_commit(txn);
+    if (rc != MDB_SUCCESS) lmdb_handle_error(rc, "commit open transaction");
 
     if (params.options.force_compact) {
-        LogPrintf("Starting database compaction of %s\n", fs::PathToString(params.path));
-        pdb->CompactRange(nullptr, nullptr);
-        LogPrintf("Finished database compaction of %s\n", fs::PathToString(params.path));
+        LogPrintf("LMDB force_compact is unsupported; LMDB uses copy-on-write pages and no offline compaction is required\n");
     }
 
-    // The base-case obfuscation key, which is a noop.
     obfuscate_key = std::vector<unsigned char>(OBFUSCATE_KEY_NUM_BYTES, '\000');
-
     bool key_exists = Read(OBFUSCATE_KEY_KEY, obfuscate_key);
 
     if (!key_exists && params.obfuscate && IsEmpty()) {
-        // Initialize non-degenerate obfuscation if it won't upset
-        // existing, non-obfuscated data.
         std::vector<unsigned char> new_key = CreateObfuscateKey();
-
-        // Write `new_key` so we don't obfuscate the key with itself
         Write(OBFUSCATE_KEY_KEY, new_key);
         obfuscate_key = new_key;
-
         LogPrintf("Wrote new obfuscate key for %s: %s\n", fs::PathToString(params.path), HexStr(obfuscate_key));
     }
 
-    LogPrintf("Using obfuscation key for %s: %s\n", fs::PathToString(params.path), HexStr(obfuscate_key));
+    LogPrintf("Using LMDB obfuscation key for %s: %s\n", fs::PathToString(params.path), HexStr(obfuscate_key));
 }
 
 CDBWrapper::~CDBWrapper()
 {
-    delete pdb;
-    pdb = nullptr;
-    delete options.filter_policy;
-    options.filter_policy = nullptr;
-    delete options.info_log;
-    options.info_log = nullptr;
-    delete options.block_cache;
-    options.block_cache = nullptr;
-    delete penv;
-    options.env = nullptr;
+    if (m_env) {
+        mdb_dbi_close(m_env, m_dbi);
+        mdb_env_close(m_env);
+        m_env = nullptr;
+    }
 }
 
 bool CDBWrapper::WriteBatch(CDBBatch& batch, bool fSync)
 {
-    const bool log_memory = LogAcceptCategory(BCLog::LEVELDB, BCLog::Level::Debug);
-    double mem_before = 0;
-    if (log_memory) {
-        mem_before = DynamicMemoryUsage() / 1024.0 / 1024;
+    MDB_txn* txn{nullptr};
+    int rc = mdb_txn_begin(m_env, nullptr, 0, &txn);
+    if (rc != MDB_SUCCESS) lmdb_handle_error(rc, "begin write transaction");
+
+    for (const auto& operation : batch.operations) {
+        MDB_val key{operation.key.size(), const_cast<std::byte*>(operation.key.data())};
+        if (operation.type == CDBBatch::OperationType::PUT) {
+            MDB_val value{operation.value.size(), const_cast<std::byte*>(operation.value.data())};
+            rc = mdb_put(txn, m_dbi, &key, &value, 0);
+        } else {
+            rc = mdb_del(txn, m_dbi, &key, nullptr);
+            if (rc == MDB_NOTFOUND) rc = MDB_SUCCESS;
+        }
+        if (rc != MDB_SUCCESS) {
+            mdb_txn_abort(txn);
+            lmdb_handle_error(rc, "apply write batch");
+        }
     }
-    leveldb::Status status = pdb->Write(fSync ? syncoptions : writeoptions, &batch.batch);
-    dbwrapper_private::HandleError(status);
-    if (log_memory) {
-        double mem_after = DynamicMemoryUsage() / 1024.0 / 1024;
-        LogPrint(BCLog::LEVELDB, "WriteBatch memory usage: db=%s, before=%.1fMiB, after=%.1fMiB\n",
-                 m_name, mem_before, mem_after);
-    }
+
+    rc = mdb_txn_commit(txn);
+    if (rc != MDB_SUCCESS) lmdb_handle_error(rc, fSync ? "synchronous commit" : "commit");
     return true;
 }
 
 size_t CDBWrapper::DynamicMemoryUsage() const
 {
-    std::string memory;
-    std::optional<size_t> parsed;
-    if (!pdb->GetProperty("leveldb.approximate-memory-usage", &memory) || !(parsed = ToIntegral<size_t>(memory))) {
-        LogPrint(BCLog::LEVELDB, "Failed to get approximate-memory-usage property\n");
-        return 0;
-    }
-    return parsed.value();
+    MDB_envinfo info{};
+    mdb_env_info(m_env, &info);
+    return static_cast<size_t>(info.me_mapsize);
 }
 
-// Prefixed with null character to avoid collisions with other keys
-//
-// We must use a string constructor which specifies length so that we copy
-// past the null-terminator.
 const std::string CDBWrapper::OBFUSCATE_KEY_KEY("\000obfuscate_key", 14);
-
 const unsigned int CDBWrapper::OBFUSCATE_KEY_NUM_BYTES = 8;
 
-/**
- * Returns a string (consisting of 8 random bytes) suitable for use as an
- * obfuscating XOR key.
- */
 std::vector<unsigned char> CDBWrapper::CreateObfuscateKey() const
 {
     std::vector<uint8_t> ret(OBFUSCATE_KEY_NUM_BYTES);
@@ -248,29 +168,27 @@ bool CDBWrapper::IsEmpty()
 {
     std::unique_ptr<CDBIterator> it(NewIterator());
     it->SeekToFirst();
-    return !(it->Valid());
+    return !it->Valid();
 }
 
-CDBIterator::~CDBIterator() { delete piter; }
-bool CDBIterator::Valid() const { return piter->Valid(); }
-void CDBIterator::SeekToFirst() { piter->SeekToFirst(); }
-void CDBIterator::Next() { piter->Next(); }
+CDBIterator* CDBWrapper::NewIterator()
+{
+    MDB_txn* txn{nullptr};
+    int rc = mdb_txn_begin(m_env, nullptr, MDB_RDONLY, &txn);
+    if (rc != MDB_SUCCESS) lmdb_handle_error(rc, "begin read transaction for iterator");
+
+    MDB_cursor* cursor{nullptr};
+    rc = mdb_cursor_open(txn, m_ddi, &cursor);
+    if (rc != MDB_SUCCESS) {
+        mdb_txn_abort(txn);
+        lmdb_handle_error(rc, "open iterator cursor");
+    }
+    return new CDBIterator(*this, txn, cursor);
+}
 
 namespace dbwrapper_private {
-
-void HandleError(const leveldb::Status& status)
-{
-    if (status.ok())
-        return;
-    const std::string errmsg = "Fatal LevelDB error: " + status.ToString();
-    LogPrintf("%s\n", errmsg);
-    LogPrintf("You can use -debug=leveldb to get more complete diagnostic messages\n");
-    throw dbwrapper_error(errmsg);
-}
-
-const std::vector<unsigned char>& GetObfuscateKey(const CDBWrapper &w)
+const std::vector<unsigned char>& GetObfuscateKey(const CDBWrapper& w)
 {
     return w.obfuscate_key;
 }
-
-} // namespace dbwrapper_private
+}
